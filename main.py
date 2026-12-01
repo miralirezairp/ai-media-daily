@@ -2,10 +2,10 @@
 import os
 import re
 import json
-import time
+import html
 import base64
 import calendar
-import html
+import hashlib
 
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
@@ -18,28 +18,45 @@ import feedparser
 # CONFIG
 # ==================================================
 
-GROQ_API_KEY = os.environ["GROQ_API_KEY"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = os.environ["CHANNEL_ID"]
+GROQ_API_KEY = os.environ["GROQ_API_KEY"]
+
+GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
+GITHUB_REPOSITORY = os.environ["GITHUB_REPOSITORY"]
+GITHUB_BRANCH = os.getenv("GITHUB_REF_NAME", "main")
 
 GROQ_MODEL = "openai/gpt-oss-120b"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 TEHRAN = ZoneInfo("Asia/Tehran")
-
-REPO = os.environ["GITHUB_REPOSITORY"]
-GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
-BRANCH = os.getenv("GITHUB_REF_NAME", "main")
-
 CHANNEL_TAG = "@aimediadaily"
 
 STATE_URL = (
-    f"https://api.github.com/repos/{REPO}/contents/state.json"
+    f"https://api.github.com/repos/"
+    f"{GITHUB_REPOSITORY}/contents/state.json"
 )
+
+# چهار خبر، دو آموزش، یک پرامپت و یک تحلیل
+CONTENT_SCHEDULE = [
+    "news", "tip", "news", "tip",
+    "prompt", "news", "insight", "news"
+]
+
+# حداقل امتیاز برای اینکه خبر، برنامه عادی را کنار بزند
+BREAKING_THRESHOLD = 70
+
+# حداکثر عمر خبرها
+MAX_NEWS_AGE_HOURS = 120
+
+SESSION = requests.Session()
+SESSION.headers.update({
+    "User-Agent": "AI-Media-Daily/2.0"
+})
 
 
 # ==================================================
-# NEWS SOURCES
+# RSS SOURCES
 # ==================================================
 
 FEEDS = {
@@ -53,19 +70,6 @@ FEEDS = {
 }
 
 
-# 4 News + 2 Tips + 1 Prompt + 1 Insight
-CONTENT_SCHEDULE = [
-    "news",
-    "tip",
-    "news",
-    "tip",
-    "prompt",
-    "news",
-    "insight",
-    "news",
-]
-
-
 # ==================================================
 # GITHUB STATE
 # ==================================================
@@ -74,15 +78,15 @@ def github_headers():
     return {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
         "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
+        "X-GitHub-Api-Version": "2022-11-28"
     }
 
 
 def load_state():
-    response = requests.get(
+    response = SESSION.get(
         STATE_URL,
         headers=github_headers(),
-        params={"ref": BRANCH},
+        params={"ref": GITHUB_BRANCH},
         timeout=30
     )
 
@@ -95,29 +99,28 @@ def load_state():
     response.raise_for_status()
 
     data = response.json()
-    raw = base64.b64decode(data["content"])
-    state = json.loads(raw.decode("utf-8"))
+    content = base64.b64decode(data["content"])
 
-    return state, data["sha"]
+    return json.loads(content.decode("utf-8")), data["sha"]
 
 
 def save_state(state, sha=None):
-    raw = json.dumps(
+    content = json.dumps(
         state,
         ensure_ascii=False,
         indent=2
     ).encode("utf-8")
 
     payload = {
-        "message": "Update AI Media Daily history",
-        "content": base64.b64encode(raw).decode("utf-8"),
-        "branch": BRANCH
+        "message": "Update AI Media Daily state",
+        "content": base64.b64encode(content).decode("utf-8"),
+        "branch": GITHUB_BRANCH
     }
 
     if sha:
         payload["sha"] = sha
 
-    response = requests.put(
+    response = SESSION.put(
         STATE_URL,
         headers=github_headers(),
         json=payload,
@@ -128,121 +131,24 @@ def save_state(state, sha=None):
 
 
 # ==================================================
-# TEXT CLEANING
+# UTILITIES
 # ==================================================
 
 def clean_text(value):
     value = html.unescape(value or "")
     value = re.sub(r"<[^>]+>", " ", value)
     value = re.sub(r"\s+", " ", value)
-
     return value.strip()
 
 
-# ==================================================
-# NEWS COLLECTION
-# ==================================================
-
-def get_news():
-    articles = []
-
-    for source, feed_url in FEEDS.items():
-        try:
-            response = requests.get(
-                feed_url,
-                headers={
-                    "User-Agent": "AIMediaDaily/1.0"
-                },
-                timeout=25
-            )
-
-            response.raise_for_status()
-
-            feed = feedparser.parse(response.content)
-
-            for entry in feed.entries[:15]:
-                title = clean_text(entry.get("title", ""))
-                summary = clean_text(entry.get("summary", ""))
-
-                published = (
-                    entry.get("published_parsed")
-                    or entry.get("updated_parsed")
-                )
-
-                link = entry.get("link", "")
-
-                if not title or not summary or not published:
-                    continue
-
-                if not link or len(summary) < 60:
-                    continue
-
-                timestamp = calendar.timegm(published)
-
-                published_date = datetime.fromtimestamp(
-                    timestamp,
-                    tz=timezone.utc
-                )
-
-                age = datetime.now(timezone.utc) - published_date
-
-                if age < timedelta(0):
-                    continue
-
-                if age > timedelta(days=5):
-                    continue
-
-                articles.append({
-                    "id": link,
-                    "title": title,
-                    "summary": summary[:3500],
-                    "source": source,
-                    "date": published_date.astimezone(
-                        TEHRAN
-                    ).strftime("%Y/%m/%d")
-                })
-
-        except Exception as error:
-            print(f"RSS error - {source}: {error}")
-
-    return articles
+def make_id(value):
+    return hashlib.sha256(
+        value.encode("utf-8")
+    ).hexdigest()[:20]
 
 
-# ==================================================
-# AI EDITOR
-# ==================================================
-
-SYSTEM_STYLE = """
-تو سردبیر حرفه‌ای یک رسانه فارسی‌زبان درباره هوش مصنوعی
-در صنعت رسانه و تولید محتوا هستی.
-
-مخاطبان:
-- تولیدکنندگان محتوا
-- عکاسان
-- فیلم‌سازان
-- تدوینگران
-- طراحان گرافیک
-- فعالان تبلیغات
-- مدیران کسب‌وکار
-
-قواعد نگارش:
-1. فارسی روان، دقیق و امروزی بنویس.
-2. لحن حرفه‌ای، هوشمندانه و جذاب داشته باش.
-3. از تیترهای کلیشه‌ای دوری کن.
-4. آمار و اطلاعات جعلی تولید نکن.
-5. لینک سایت‌ها را در متن منتشرشده قرار نده.
-6. محتوا کوتاه و مناسب تلگرام باشد.
-7. از تکرار عبارت‌ها و موضوعات قبلی پرهیز کن.
-8. از ایموجی‌های مرتبط و به‌اندازه استفاده کن.
-9. متن نباید شبیه پاسخ خشک و ماشینی هوش مصنوعی باشد.
-10. از پاراگراف‌های کوتاه و خوانا استفاده کن.
-11. خروجی فقط متن نهایی پست باشد.
-12. از نوشتن توضیح درباره دستورالعمل‌ها خودداری کن.
-"""
-
-
-def ask_ai(instructions, context):
-    response = requests.post(
+def ai_request(system_prompt, user_prompt, temperature=0.4):
+    response = SESSION.post(
         GROQ_URL,
         headers={
             "Authorization": f"Bearer {GROQ_API_KEY}",
@@ -253,291 +159,655 @@ def ask_ai(instructions, context):
             "messages": [
                 {
                     "role": "system",
-                    "content": instructions
+                    "content": system_prompt
                 },
                 {
                     "role": "user",
-                    "content": context
+                    "content": user_prompt
                 }
             ],
-            "temperature": 0.55,
-            "max_tokens": 1100
+            "temperature": temperature,
+            "max_tokens": 1800
         },
-        timeout=90
+        timeout=100
     )
 
     if not response.ok:
         raise RuntimeError(
-            f"Groq API error {response.status_code}: "
+            f"Groq error {response.status_code}: "
             f"{response.text[:1500]}"
         )
 
-    result = response.json()
-    content = result["choices"][0]["message"]["content"]
+    data = response.json()
+    result = data["choices"][0]["message"]["content"]
 
-    if not content:
-        raise RuntimeError("Groq returned empty content")
+    if not result:
+        raise RuntimeError("AI returned empty response")
 
-    return content.strip()
+    return result.strip()
 
 
 # ==================================================
-# NEWS POST
+# COLLECT RSS NEWS
 # ==================================================
 
-def generate_news(article):
-    instructions = SYSTEM_STYLE + """
+def collect_rss_news():
+    articles = []
 
-یک خبر واقعی را برای کانال تلگرام آماده کن.
+    for source, feed_url in FEEDS.items():
+        try:
+            response = SESSION.get(
+                feed_url,
+                timeout=25
+            )
+            response.raise_for_status()
 
-فقط از اطلاعات موجود در عنوان و خلاصه استفاده کن.
-اگر اطلاعات کافی نیست، جزئیات را حدس نزن.
+            feed = feedparser.parse(response.content)
 
-ساختار پیشنهادی:
+            for entry in feed.entries[:20]:
+                title = clean_text(entry.get("title", ""))
+                summary = clean_text(
+                    entry.get("summary", "")
+                    or entry.get("description", "")
+                )
 
-📡 تیتر جذاب و دقیق
+                link = entry.get("link", "")
 
-خلاصه خبر در چند جمله کوتاه و قابل فهم.
+                published = (
+                    entry.get("published_parsed")
+                    or entry.get("updated_parsed")
+                )
 
-🔍 جزئیات مهم اتفاق
+                if not title or not link or not published:
+                    continue
 
-🎯 اهمیت این اتفاق برای فعالان تولید محتوا و رسانه.
+                timestamp = calendar.timegm(published)
 
-━━━━━━━━━━━━━━
+                published_at = datetime.fromtimestamp(
+                    timestamp,
+                    timezone.utc
+                )
 
-منبع: نام منبع
-تاریخ انتشار: تاریخ ارائه‌شده
+                age = datetime.now(timezone.utc) - published_at
 
-نکته:
-خبر را مثل یک رسانه تخصصی و حرفه‌ای روایت کن.
-از اغراق و تیتر زرد خودداری کن.
-لینک خبر را ننویس.
-"""
+                if age < timedelta(0):
+                    continue
 
-    context = json.dumps(
-        article,
-        ensure_ascii=False
+                if age > timedelta(hours=MAX_NEWS_AGE_HOURS):
+                    continue
+
+                if len(summary) < 30:
+                    summary = title
+
+                articles.append({
+                    "id": make_id(link),
+                    "title": title,
+                    "summary": summary[:2500],
+                    "source": source,
+                    "url": link,
+                    "published": published_at.isoformat(),
+                    "date": published_at.astimezone(
+                        TEHRAN
+                    ).strftime("%Y/%m/%d"),
+                    "type": "rss",
+                    "points": 0,
+                    "comments": 0
+                })
+
+        except Exception as error:
+            print(f"RSS failed: {source}: {error}")
+
+    print(f"RSS articles collected: {len(articles)}")
+
+    return articles
+
+
+# ==================================================
+# COLLECT HACKER NEWS
+# ==================================================
+
+HN_BASE = "https://hacker-news.firebaseio.com/v0"
+
+
+def collect_hacker_news():
+    articles = []
+
+    try:
+        ids = []
+
+        for endpoint in ["topstories", "newstories"]:
+            response = SESSION.get(
+                f"{HN_BASE}/{endpoint}.json",
+                timeout=20
+            )
+            response.raise_for_status()
+
+            ids.extend(response.json()[:35])
+
+        ids = list(dict.fromkeys(ids))
+
+        for story_id in ids:
+            try:
+                response = SESSION.get(
+                    f"{HN_BASE}/item/{story_id}.json",
+                    timeout=15
+                )
+                response.raise_for_status()
+
+                item = response.json()
+
+                if not item or item.get("type") != "story":
+                    continue
+
+                if item.get("deleted") or item.get("dead"):
+                    continue
+
+                title = clean_text(item.get("title", ""))
+                url = item.get("url", "")
+
+                if not title or not url:
+                    continue
+
+                timestamp = item.get("time")
+
+                if not timestamp:
+                    continue
+
+                published_at = datetime.fromtimestamp(
+                    timestamp,
+                    timezone.utc
+                )
+
+                age = datetime.now(timezone.utc) - published_at
+
+                if age < timedelta(0):
+                    continue
+
+                if age > timedelta(hours=MAX_NEWS_AGE_HOURS):
+                    continue
+
+                points = int(item.get("score", 0))
+                comments = int(item.get("descendants", 0))
+
+                articles.append({
+                    "id": make_id(url),
+                    "title": title,
+                    "summary": title,
+                    "source": "Hacker News",
+                    "url": url,
+                    "published": published_at.isoformat(),
+                    "date": published_at.astimezone(
+                        TEHRAN
+                    ).strftime("%Y/%m/%d"),
+                    "type": "hackernews",
+                    "points": points,
+                    "comments": comments
+                })
+
+            except Exception as error:
+                print(f"HN item error {story_id}: {error}")
+
+    except Exception as error:
+        print("Hacker News collection failed:", error)
+
+    print(f"Hacker News articles collected: {len(articles)}")
+
+    return articles
+
+
+# ==================================================
+# MERGE AND FILTER NEWS
+# ==================================================
+
+def collect_all_news(seen_news):
+    rss = collect_rss_news()
+    hacker = collect_hacker_news()
+
+    combined = rss + hacker
+
+    unique = {}
+    for article in combined:
+        if article["id"] not in seen_news:
+            unique[article["id"]] = article
+
+    result = list(unique.values())
+
+    # اولویت اولیه: خبرهای جدیدتر و دارای تعامل بیشتر
+    def initial_score(article):
+        points = article["points"]
+        comments = article["comments"]
+
+        popularity = min(points / 10, 10)
+        discussion = min(comments / 10, 10)
+
+        published = datetime.fromisoformat(
+            article["published"]
+        )
+
+        age_hours = (
+            datetime.now(timezone.utc) - published
+        ).total_seconds() / 3600
+
+        freshness = max(0, 10 - age_hours / 12)
+
+        return popularity + discussion + freshness
+
+    result.sort(
+        key=initial_score,
+        reverse=True
     )
 
-    return ask_ai(instructions, context)
+    # محدود کردن ورودی مدل
+    return result[:35]
 
 
 # ==================================================
-# EDUCATIONAL POST
+# AI NEWS RANKING
+# ==================================================
+
+RANKING_PROMPT = """
+تو سردبیر ارشد یک رسانه تخصصی هوش مصنوعی هستی.
+
+وظیفه تو انتخاب خبرهایی است که واقعاً ارزش انتشار دارند.
+
+به این موضوعات بالاترین اولویت را بده:
+
+1. مدل هوش مصنوعی جدید با قابلیت تحول‌آفرین
+2. دستاورد علمی یا فنی بزرگ
+3. ابزار جدید با کاربرد واقعی و گسترده
+4. تغییر مهم در آینده تولید محتوا، طراحی، فیلم و تبلیغات
+5. خبرهایی که در مدت کوتاه توجه و تعامل زیادی گرفته‌اند
+6. سرمایه‌گذاری، همکاری یا تصمیم استراتژیک مهم شرکت‌های AI
+
+خبرهای معمولی، تبلیغاتی، تکراری و کم‌اهمیت باید امتیاز پایین بگیرند.
+
+برای هر خبر این امتیازها را تعیین کن:
+
+- impact: میزان تأثیر بر آینده، از 0 تا 100
+- virality: میزان استقبال و محبوبیت قابل مشاهده، از 0 تا 100
+- novelty: تازگی و غیرتکراری بودن، از 0 تا 100
+- credibility: اعتبار منبع و شواهد، از 0 تا 100
+
+امتیاز نهایی را با این فرمول محاسبه کن:
+
+score =
+impact * 0.35 +
+virality * 0.25 +
+novelty * 0.20 +
+credibility * 0.20
+
+نکات مهم:
+- تعداد بازدید را حدس نزن.
+- محبوبیت را فقط از شاخص‌های ارائه‌شده ارزیابی کن.
+- اگر خبر از Hacker News آمده، امتیاز و تعداد نظرات را در نظر بگیر.
+- اگر خبر از RSS آمده و شاخص تعامل ندارد، virality را با احتیاط امتیاز بده.
+- خبرهای نامرتبط با هوش مصنوعی را رد کن.
+- خبرهای فاقد اطلاعات کافی را امتیاز پایین بده.
+
+فقط JSON معتبر برگردان.
+هیچ توضیح اضافه‌ای ننویس.
+
+ساختار خروجی:
+
+{
+  "ranked": [
+    {
+      "id": "شناسه خبر",
+      "impact": 80,
+      "virality": 70,
+      "novelty": 90,
+      "credibility": 95,
+      "score": 83,
+      "reason": "دلیل کوتاه انتخاب"
+    }
+  ]
+}
+"""
+
+
+def rank_news(articles):
+    if not articles:
+        return []
+
+    compact = []
+
+    for article in articles:
+        compact.append({
+            "id": article["id"],
+            "title": article["title"],
+            "summary": article["summary"][:500],
+            "source": article["source"],
+            "date": article["date"],
+            "points": article["points"],
+            "comments": article["comments"]
+        })
+
+    raw = ai_request(
+        RANKING_PROMPT,
+        json.dumps(compact, ensure_ascii=False),
+        temperature=0.2
+    )
+
+    # استخراج JSON حتی اگر مدل اطرافش متن اضافه گذاشت
+    match = re.search(r"\{.*\}", raw, re.DOTALL)
+
+    if not match:
+        raise RuntimeError("AI ranking returned invalid JSON")
+
+    data = json.loads(match.group(0))
+    ranked = data.get("ranked", [])
+
+    article_map = {
+        article["id"]: article
+        for article in articles
+    }
+
+    results = []
+
+    for item in ranked:
+        article_id = item.get("id")
+
+        if article_id not in article_map:
+            continue
+
+        try:
+            impact = max(0, min(100, float(item["impact"])))
+            virality = max(0, min(100, float(item["virality"])))
+            novelty = max(0, min(100, float(item["novelty"])))
+            credibility = max(0, min(100, float(item["credibility"])))
+
+            calculated_score = (
+                impact * 0.35
+                + virality * 0.25
+                + novelty * 0.20
+                + credibility * 0.20
+            )
+
+            article = article_map[article_id].copy()
+
+            article["score"] = round(calculated_score)
+            article["reason"] = clean_text(
+                item.get("reason", "")
+            )
+
+            results.append(article)
+
+        except (ValueError, TypeError, KeyError):
+            continue
+
+    results.sort(
+        key=lambda item: item["score"],
+        reverse=True
+    )
+
+    for article in results[:10]:
+        print(
+            "RANK:",
+            article["score"],
+            article["source"],
+            article["title"]
+        )
+
+    return results
+
+
+# ==================================================
+# GENERATE NEWS POST
+# ==================================================
+
+EDITOR_PROMPT = """
+تو سردبیر و نویسنده یک رسانه حرفه‌ای فارسی درباره هوش مصنوعی هستی.
+
+مخاطب تو فعالان تولید محتوا، تبلیغات، طراحی، عکاسی،
+فیلم‌سازی، تدوین و مدیران کسب‌وکار هستند.
+
+قواعد:
+- فارسی روان و دقیق بنویس.
+- خبر را جذاب اما بدون اغراق روایت کن.
+- از اطلاعاتی که در ورودی وجود ندارد چیزی نساز.
+- اگر موضوع هنوز در حد آزمایش است، آن را قطعی معرفی نکن.
+- از تیتر زرد و کلیشه‌ای دوری کن.
+- متن مناسب تلگرام باشد.
+- پاراگراف‌ها کوتاه باشند.
+- لینک خام ننویس.
+- فقط متن نهایی را تحویل بده.
+
+ساختار خبر:
+
+تیتر جذاب و دقیق
+
+شرح اتفاق در چند جمله.
+
+🔍 چه چیزی این خبر را مهم می‌کند؟
+
+توضیح روشن درباره اهمیت فناوری یا اتفاق.
+
+🎯 چه تأثیری بر آینده دارد؟
+
+نتیجه عملی برای مخاطب.
+
+از تکرار عنوان در متن خودداری کن.
+"""
+
+
+def generate_news(article):
+    context = {
+        "title": article["title"],
+        "summary": article["summary"],
+        "source": article["source"],
+        "date": article["date"],
+        "popularity_points": article["points"],
+        "popularity_comments": article["comments"],
+        "editor_score": article.get("score", 0),
+        "editor_reason": article.get("reason", "")
+    }
+
+    return ai_request(
+        EDITOR_PROMPT,
+        json.dumps(context, ensure_ascii=False),
+        temperature=0.45
+    )
+
+
+# ==================================================
+# GENERATE EDUCATIONAL CONTENT
 # ==================================================
 
 def generate_tip():
     topics = [
-        "ساخت ویدیو با هوش مصنوعی",
-        "نورپردازی مجازی و تغییر نور عکس",
-        "تولید تصویر تبلیغاتی محصول",
-        "تدوین ویدیو با ابزارهای هوشمند",
-        "ساخت صدا و گویندگی مصنوعی",
-        "طراحی هویت بصری با کمک AI",
+        "تولید تصویر تبلیغاتی محصول با هوش مصنوعی",
         "ساخت ویدیو از تصویر ثابت",
-        "بهبود کیفیت عکس و ویدیو",
+        "نورپردازی مجازی در عکاسی",
+        "تدوین هوشمند ویدیو",
+        "طراحی هویت بصری با کمک AI",
+        "ساخت صدای گوینده مصنوعی",
         "نوشتن پرامپت حرفه‌ای",
+        "حذف و تغییر پس‌زمینه ویدیو",
+        "ساخت تیزر تبلیغاتی با ابزارهای AI",
+        "بهبود کیفیت عکس و ویدیو",
         "تولید محتوای شبکه‌های اجتماعی",
-        "ساخت تیزر تبلیغاتی با هوش مصنوعی",
-        "حذف و جایگزینی پس‌زمینه ویدیو"
+        "ساخت تصاویر سینمایی با هوش مصنوعی"
     ]
 
-    index = int(time.time()) // 10800 % len(topics)
-    topic = topics[index]
+    index = datetime.now(TEHRAN).timetuple().tm_yday
+    topic = topics[index % len(topics)]
 
-    instructions = SYSTEM_STYLE + """
-
-یک آموزش کوتاه و واقعاً کاربردی درباره موضوع مشخص‌شده بنویس.
+    prompt = """
+یک آموزش کوتاه، کاربردی و دقیق درباره موضوع داده‌شده بنویس.
 
 ساختار:
 
 🎓 عنوان آموزشی جذاب
 
-توضیح مختصر مسئله و کاربرد آن.
+توضیح کوتاه درباره کاربرد موضوع.
 
-🛠 روش انجام کار:
+🛠 مراحل اجرا:
 
 ۱. مرحله اول
 ۲. مرحله دوم
 ۳. مرحله سوم
 
 💡 نکته حرفه‌ای:
-یک ترفند کاربردی برای نتیجه بهتر.
+یک ترفند کاربردی و قابل اجرا.
 
-آموزش باید قابل اجرا و مفید باشد.
-از معرفی قابلیت‌های خیالی ابزارها خودداری کن.
+از معرفی قابلیت خیالی یا ادعای نادرست خودداری کن.
+متن را برای تلگرام آماده کن.
 """
 
-    return ask_ai(instructions, topic)
+    return ai_request(prompt, topic, temperature=0.6)
 
 
 # ==================================================
-# IMAGE PROMPT POST
+# GENERATE IMAGE PROMPT
 # ==================================================
 
 def generate_prompt():
-    instructions = """
-
+    prompt = """
 تو متخصص طراحی پرامپت برای تولید تصویر تبلیغاتی هستی.
 
-یک ایده خلاقانه و حرفه‌ای در حوزه‌های زیر انتخاب کن:
+یک ایده خلاقانه و حرفه‌ای در حوزه تبلیغات، عکاسی،
+طراحی گرافیک یا تولید محتوا انتخاب کن.
 
-- عکاسی تبلیغاتی
-- تولید محتوا
-- طراحی گرافیک
-- فیلم‌سازی
-- تبلیغات
-- تکنولوژی و هوش مصنوعی
-
-ساختار خروجی:
+ساختار:
 
 🎨 ایده امروز
 
-توضیح کوتاه و جذاب فارسی درباره ایده تصویر.
+توضیح کوتاه فارسی درباره ایده.
 
 📝 پرامپت آماده کپی:
 
 یک پرامپت انگلیسی دقیق و حرفه‌ای بنویس.
+نورپردازی، ترکیب‌بندی، زاویه دوربین، متریال،
+سبک بصری و جزئیات تصویر را مشخص کن.
 
-پرامپت باید درباره این موارد توضیح کافی داشته باشد:
-- نورپردازی
-- ترکیب‌بندی
-- زاویه دوربین
-- جنس متریال
-- سبک بصری
-- کیفیت و جزئیات
-
-پرامپت باید خلاقانه، کاربردی و قابل استفاده در ابزارهای تولید تصویر باشد.
-
+پرامپت باید قابل استفاده در ابزارهای تولید تصویر باشد.
 فقط متن نهایی را بنویس.
 """
 
-    context = (
-        "Create a fresh, original and commercially useful "
-        "AI image generation prompt for media professionals."
+    return ai_request(
+        prompt,
+        "Create a fresh, original commercial image prompt.",
+        temperature=0.8
     )
-
-    return ask_ai(instructions, context)
 
 
 # ==================================================
-# ANALYSIS POST
+# GENERATE INSIGHT
 # ==================================================
 
 def generate_insight():
-    instructions = SYSTEM_STYLE + """
-
-یک تحلیل کوتاه و هوشمندانه درباره تأثیر هوش مصنوعی
-بر آینده تولید محتوا، تبلیغات، عکاسی یا فیلم‌سازی بنویس.
+    prompt = """
+یک تحلیل کوتاه و هوشمندانه درباره آینده هوش مصنوعی
+در تولید محتوا، تبلیغات، عکاسی یا فیلم‌سازی بنویس.
 
 ساختار:
 
-🧠 یک عنوان جذاب و فکری
+🧠 یک عنوان فکری و جذاب
 
-یک مسئله واقعی مطرح کن.
+یک تغییر یا مسئله واقعی را مطرح کن.
 
-از زاویه‌ای متفاوت به آن نگاه کن.
+🔎 توضیح بده چرا اهمیت دارد.
 
-🔎 توضیح بده چرا این موضوع اهمیت دارد.
+💡 در پایان یک نتیجه عملی برای فعالان این صنعت ارائه بده.
 
-💡 در پایان یک نتیجه عملی و قابل استفاده ارائه بده.
-
-از پیش‌بینی قطعی و ادعاهای بدون پشتوانه خودداری کن.
+از پیش‌بینی قطعی و اطلاعات ساختگی پرهیز کن.
+متن مناسب تلگرام باشد.
 """
 
-    context = (
-        "یک تحلیل تازه و غیرتکراری برای فعالان "
-        "رسانه و تولید محتوا بنویس."
+    return ai_request(
+        prompt,
+        "یک تحلیل تازه و غیرتکراری درباره تغییرات صنعت رسانه با AI.",
+        temperature=0.7
     )
 
-    return ask_ai(instructions, context)
-
 
 # ==================================================
-# TELEGRAM POST DESIGN
+# POST FORMATTING
 # ==================================================
 
-def get_post_header(content_type):
+def format_post(content, content_type, article=None):
     headers = {
-        "news": "📡 <b>AI NEWS | اخبار هوش مصنوعی</b>",
-        "tip": "🎓 <b>AI ACADEMY | آموزش هوش مصنوعی</b>",
+        "news": "📡 <b>AI NEWS | اخبار مهم هوش مصنوعی</b>",
+        "tip": "🎓 <b>AI ACADEMY | آموزش کاربردی</b>",
         "prompt": "🎨 <b>AI PROMPT | پرامپت روز</b>",
-        "insight": "🧠 <b>AI INSIGHT | نگاه عمیق‌تر</b>"
+        "insight": "🧠 <b>AI INSIGHT | تحلیل و آینده‌نگری</b>"
     }
 
-    return headers.get(
-        content_type,
-        "🤖 <b>AI MEDIA DAILY</b>"
-    )
+    content = content.strip()
+    content = content.replace("```", "")
 
+    title = ""
+    body = content
 
-def format_post(message, content_type):
-    message = message.strip()
+    lines = content.splitlines()
 
-    # Remove accidental Markdown code fences
-    message = message.replace("```", "")
+    for line in lines:
+        if line.strip():
+            title = line.strip()
+            break
 
-    # Split title and body
-    lines = message.splitlines()
+    if title:
+        position = content.find(title)
+        body = content[position + len(title):].strip()
 
-    clean_lines = [
-        line.strip()
-        for line in lines
-    ]
+    title_html = html.escape(title)
+    body_html = html.escape(body)
 
-    clean_lines = [
-        line for line in clean_lines
-        if line
-    ]
-
-    if not clean_lines:
-        raise RuntimeError("Empty post")
-
-    title = clean_lines[0]
-    body = "\n\n".join(clean_lines[1:])
-
-    # Escape HTML special characters
-    title = html.escape(title)
-    body = html.escape(body)
-
-    # Make English prompt easy to copy
     if content_type == "prompt":
         marker = "پرامپت آماده کپی:"
         if marker in body:
-            parts = body.split(marker, 1)
-            body = (
-                parts[0]
-                + "<b>"
+            before, after = body.split(marker, 1)
+            body_html = (
+                html.escape(before)
+                + "\n\n<b>"
                 + marker
-                + "</b>\n\n"
+                + "</b>\n"
                 + "<pre>"
-                + parts[1].strip()
+                + html.escape(after.strip())
                 + "</pre>"
             )
 
+    footer = ""
+
+    if article:
+        footer = (
+            "\n\n"
+            + "📍 منبع: "
+            + html.escape(article["source"])
+            + "\n"
+            + "📅 تاریخ: "
+            + html.escape(article["date"])
+            + "\n"
+            + "⭐ امتیاز تحریریه: "
+            + str(article.get("score", 0))
+            + "/100"
+        )
+
     post = (
-        get_post_header(content_type)
+        headers.get(content_type, "🤖 <b>AI MEDIA DAILY</b>")
         + "\n"
         + "━━━━━━━━━━━━━━━━━━"
         + "\n\n"
         + "<b>"
-        + title
+        + title_html
         + "</b>"
         + "\n\n"
-        + body
+        + body_html
+        + footer
         + "\n\n"
         + "━━━━━━━━━━━━━━━━━━"
         + "\n"
         + "📌 <b>AI Media Daily</b>"
         + "\n"
-        + f"🔗 {CHANNEL_TAG}"
+        + "🔗 "
+        + CHANNEL_TAG
     )
 
     return post[:3900]
 
 
 # ==================================================
-# TELEGRAM SENDER
+# TELEGRAM
 # ==================================================
 
 def send_telegram(message):
@@ -546,7 +816,7 @@ def send_telegram(message):
         f"{BOT_TOKEN}/sendMessage"
     )
 
-    response = requests.post(
+    response = SESSION.post(
         url,
         json={
             "chat_id": CHANNEL_ID,
@@ -559,26 +829,29 @@ def send_telegram(message):
 
     if not response.ok:
         raise RuntimeError(
-            f"Telegram HTTP error: {response.text[:1000]}"
+            f"Telegram error {response.status_code}: "
+            f"{response.text[:1200]}"
         )
 
     result = response.json()
 
     if not result.get("ok"):
         raise RuntimeError(
-            f"Telegram error: {result}"
+            f"Telegram returned error: {result}"
         )
+
+    return result
 
 
 # ==================================================
-# MAIN
+# MAIN PUBLISHING LOGIC
 # ==================================================
 
 def main():
     now = datetime.now(TEHRAN)
 
     slot = now.hour // 3
-    content_type = CONTENT_SCHEDULE[slot]
+    scheduled_type = CONTENT_SCHEDULE[slot]
 
     run_key = (
         now.strftime("%Y-%m-%d")
@@ -586,39 +859,68 @@ def main():
         + str(slot)
     )
 
-    print("Current Tehran time:", now.isoformat())
-    print("Publishing slot:", slot)
-    print("Content type:", content_type)
+    print("================================")
+    print("AI MEDIA DAILY")
+    print("Tehran time:", now.isoformat())
+    print("Slot:", slot)
+    print("Scheduled content:", scheduled_type)
+    print("================================")
 
     state, sha = load_state()
 
     if state.get("last_run_key") == run_key:
-        print("This slot has already been published.")
+        print("This 3-hour slot has already been published.")
         return
 
     seen_news = set(state.get("seen_news", []))
+
+    # مرحله اول: جمع‌آوری خبرها
+    articles = collect_all_news(seen_news)
+
     selected_article = None
+    content_type = scheduled_type
 
-    if content_type == "news":
-        articles = get_news()
+    # مرحله دوم: رتبه‌بندی هوشمند
+    ranked_news = []
 
-        available = [
-            article
-            for article in articles
-            if article["id"] not in seen_news
-        ]
+    if articles:
+        try:
+            ranked_news = rank_news(articles)
+        except Exception as error:
+            print("Ranking failed:", error)
 
-        if available:
-            selected_article = available[0]
+    # مرحله سوم: اولویت خبرهای مهم
+    if ranked_news:
+        best = ranked_news[0]
+
+        if best["score"] >= BREAKING_THRESHOLD:
+            selected_article = best
+            content_type = "news"
+
+            print(
+                "BREAKING NEWS SELECTED:",
+                best["score"],
+                best["title"]
+            )
+
+    # مرحله چهارم: اگر خبر بمب نبود، برنامه عادی
+    if selected_article:
+        message = generate_news(selected_article)
+
+    elif scheduled_type == "news":
+        # در نوبت خبری، بهترین خبر موجود را انتخاب کن
+        if ranked_news:
+            selected_article = ranked_news[0]
             message = generate_news(selected_article)
         else:
-            print("No fresh news found.")
+            print("No suitable news. Publishing educational content.")
+            content_type = "tip"
             message = generate_tip()
 
-    elif content_type == "tip":
+    elif scheduled_type == "tip":
         message = generate_tip()
 
-    elif content_type == "prompt":
+    elif scheduled_type == "prompt":
         message = generate_prompt()
 
     else:
@@ -627,27 +929,35 @@ def main():
     if not message or len(message.strip()) < 50:
         raise RuntimeError("Generated content is too short.")
 
-    formatted_message = format_post(
+    # مرحله پنجم: قالب‌بندی
+    formatted = format_post(
         message,
-        content_type
+        content_type,
+        selected_article
     )
 
-    print("Generated and formatted successfully.")
+    print("Final content type:", content_type)
+    print("Sending post to Telegram...")
 
-    send_telegram(formatted_message)
+    # مرحله ششم: انتشار
+    telegram_result = send_telegram(formatted)
 
-    print("Telegram publication successful.")
+    print(
+        "Published Telegram message:",
+        telegram_result["result"]["message_id"]
+    )
 
+    # مرحله هفتم: ذخیره سابقه
     if selected_article:
         seen_news.add(selected_article["id"])
 
-    state["seen_news"] = list(seen_news)[-300:]
+    state["seen_news"] = list(seen_news)[-500:]
     state["last_run_key"] = run_key
 
     save_state(state, sha)
 
-    print("Publishing history saved.")
-    print("AI Media Daily finished successfully.")
+    print("State saved.")
+    print("Publishing completed successfully.")
 
 
 if __name__ == "__main__":
