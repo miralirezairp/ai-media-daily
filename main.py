@@ -6,28 +6,37 @@ import time
 import base64
 import calendar
 import html
+import hashlib
+
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
-from urllib.parse import urlparse
 
 import requests
 import feedparser
 
 
-# ---------------- CONFIG ----------------
+# ================= CONFIG =================
 
 GROQ_API_KEY = os.environ["GROQ_API_KEY"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = os.environ["CHANNEL_ID"]
 
-GROQ_MODEL = os.getenv(
-    "GROQ_MODEL",
-    "llama-3.3-70b-versatile"
-)
+GROQ_MODEL = "openai/gpt-oss-120b"
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 TEHRAN = ZoneInfo("Asia/Tehran")
+
+REPO = os.environ["GITHUB_REPOSITORY"]
+GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
+BRANCH = os.getenv("GITHUB_REF_NAME", "main")
+
+STATE_URL = (
+    f"https://api.github.com/repos/{REPO}/contents/state.json"
+)
+
+
+# ================= NEWS SOURCES =================
 
 FEEDS = {
     "OpenAI": "https://openai.com/news/rss.xml",
@@ -39,7 +48,8 @@ FEEDS = {
     "MIT Technology Review": "https://www.technologyreview.com/topic/artificial-intelligence/feed",
 }
 
-# چهار خبر، دو آموزش، یک پرامپت، یک تحلیل
+
+# چهار خبر، دو آموزش، یک پرامپت و یک تحلیل
 CONTENT_SCHEDULE = [
     "news",
     "tip",
@@ -52,15 +62,7 @@ CONTENT_SCHEDULE = [
 ]
 
 
-# ---------------- STATE ----------------
-
-REPO = os.getenv("GITHUB_REPOSITORY", "")
-GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
-BRANCH = os.getenv("GITHUB_REF_NAME", "main")
-
-STATE_URL = (
-    f"https://api.github.com/repos/{REPO}/contents/state.json"
-)
+# ================= GITHUB STATE =================
 
 def github_headers():
     return {
@@ -71,8 +73,6 @@ def github_headers():
 
 
 def load_state():
-    if not REPO or not GITHUB_TOKEN:
-        raise RuntimeError("GitHub repository token is missing")
 
     response = requests.get(
         STATE_URL,
@@ -90,12 +90,16 @@ def load_state():
     response.raise_for_status()
 
     data = response.json()
+
     raw = base64.b64decode(data["content"])
 
-    return json.loads(raw.decode("utf-8")), data["sha"]
+    state = json.loads(raw.decode("utf-8"))
+
+    return state, data["sha"]
 
 
 def save_state(state, sha=None):
+
     raw = json.dumps(
         state,
         ensure_ascii=False,
@@ -103,7 +107,7 @@ def save_state(state, sha=None):
     ).encode("utf-8")
 
     payload = {
-        "message": "Update AI Media Daily publishing history",
+        "message": "Update AI Media Daily history",
         "content": base64.b64encode(raw).decode("utf-8"),
         "branch": BRANCH
     }
@@ -121,33 +125,55 @@ def save_state(state, sha=None):
     response.raise_for_status()
 
 
-# ---------------- RSS NEWS ----------------
+# ================= TEXT CLEANING =================
 
 def clean_text(value):
+
     value = html.unescape(value or "")
-    value = re.sub(r"<[^>]+>", " ", value)
-    value = re.sub(r"\s+", " ", value)
+
+    value = re.sub(
+        r"<[^>]+>",
+        " ",
+        value
+    )
+
+    value = re.sub(
+        r"\s+",
+        " ",
+        value
+    )
+
     return value.strip()
 
 
+# ================= NEWS COLLECTION =================
+
 def get_news():
+
     articles = []
 
     for source, feed_url in FEEDS.items():
+
         try:
+
             response = requests.get(
                 feed_url,
                 headers={
-                    "User-Agent": "AIMediaDailyBot/1.0"
+                    "User-Agent": "AIMediaDaily/1.0"
                 },
                 timeout=25
             )
+
             response.raise_for_status()
 
             feed = feedparser.parse(response.content)
 
             for entry in feed.entries[:15]:
-                title = clean_text(entry.get("title", ""))
+
+                title = clean_text(
+                    entry.get("title", "")
+                )
+
                 summary = clean_text(
                     entry.get("summary", "")
                 )
@@ -157,27 +183,33 @@ def get_news():
                     or entry.get("updated_parsed")
                 )
 
-                if not title or not published:
+                link = entry.get("link", "")
+
+                if not title or not summary or not published:
+                    continue
+
+                if not link:
                     continue
 
                 timestamp = calendar.timegm(published)
+
                 published_date = datetime.fromtimestamp(
                     timestamp,
                     tz=timezone.utc
                 )
 
-                age = datetime.now(timezone.utc) - published_date
+                age = (
+                    datetime.now(timezone.utc)
+                    - published_date
+                )
 
-                # فقط خبرهای پنج روز اخیر
-                if age < timedelta(0) or age > timedelta(days=5):
+                if age < timedelta(0):
                     continue
 
-                # خلاصه باید اطلاعات کافی داشته باشد
+                if age > timedelta(days=5):
+                    continue
+
                 if len(summary) < 60:
-                    continue
-
-                link = entry.get("link", "")
-                if not link:
                     continue
 
                 articles.append({
@@ -191,14 +223,44 @@ def get_news():
                 })
 
         except Exception as error:
-            print(f"RSS error ({source}): {error}")
+
+            print(
+                f"RSS error - {source}: {error}"
+            )
 
     return articles
 
 
-# ---------------- GROQ AI ----------------
+# ================= GROQ AI =================
+
+SYSTEM_STYLE = """
+تو سردبیر حرفه‌ای یک رسانه فارسی‌زبان درباره هوش مصنوعی
+در صنعت رسانه و تولید محتوا هستی.
+
+مخاطبان:
+- تولیدکنندگان محتوا
+- عکاسان
+- فیلم‌سازان
+- تدوینگران
+- طراحان گرافیک
+- فعالان تبلیغات
+- مدیران کسب‌وکار
+
+قواعد نگارش:
+
+1. فارسی روان، دقیق و امروزی بنویس.
+2. لحن حرفه‌ای و جذاب داشته باش.
+3. از تیترهای کلیشه‌ای دوری کن.
+4. آمار و اطلاعات جعلی تولید نکن.
+5. لینک سایت‌ها را در متن منتشرشده قرار نده.
+6. محتوا کوتاه و مناسب تلگرام باشد.
+7. از تکرار عبارت‌ها و موضوعات قبلی پرهیز کن.
+8. خروجی فقط متن نهایی پست باشد.
+"""
+
 
 def ask_ai(instructions, context):
+
     response = requests.post(
         GROQ_URL,
         headers={
@@ -218,47 +280,42 @@ def ask_ai(instructions, context):
                 }
             ],
             "temperature": 0.4,
-            "max_tokens": 750
+            "max_tokens": 900
         },
         timeout=90
     )
 
-    response.raise_for_status()
+    if not response.ok:
+
+        raise RuntimeError(
+            f"Groq API error {response.status_code}: "
+            f"{response.text[:1500]}"
+        )
 
     result = response.json()
-    return result["choices"][0]["message"]["content"].strip()
+
+    content = result["choices"][0]["message"]["content"]
+
+    if not content:
+        raise RuntimeError("Groq returned empty content")
+
+    return content.strip()
 
 
-# ---------------- CONTENT GENERATION ----------------
-
-SYSTEM_STYLE = """
-تو سردبیر حرفه‌ای یک رسانه فارسی‌زبان درباره هوش مصنوعی
-در صنعت رسانه، تولید محتوا، عکاسی، فیلم‌سازی و تبلیغات هستی.
-
-مخاطب تو تولیدکنندگان محتوا، فیلم‌سازان، عکاسان،
-طراحان گرافیک و فعالان تبلیغات هستند.
-
-قواعد:
-- فارسی روان، دقیق و امروزی بنویس.
-- لحن حرفه‌ای، جذاب و قابل فهم باشد.
-- از تیترهای کلیشه‌ای و اغراق‌آمیز دوری کن.
-- اطلاعات و آمار جعلی تولید نکن.
-- لینک سایت‌ها را در متن نیاور.
-- متن را کوتاه، کاربردی و قابل انتشار در تلگرام بنویس.
-- از تکرار جمله‌ها و عبارت‌های کلیشه‌ای خودداری کن.
-- خروجی فقط متن نهایی پست باشد.
-"""
-
+# ================= NEWS CONTENT =================
 
 def generate_news(article):
+
     instructions = SYSTEM_STYLE + """
+
 یک خبر واقعی را برای کانال تلگرام آماده کن.
 
-فقط از اطلاعات موجود در عنوان و خلاصه ارائه‌شده استفاده کن.
-اگر جزئیاتی در منبع وجود ندارد، آن را حدس نزن.
-اگر اطلاعات کافی نیست، خبر را بزرگ‌نمایی نکن.
+فقط از اطلاعات موجود در عنوان و خلاصه استفاده کن.
+
+اگر اطلاعات کافی نیست، جزئیات را حدس نزن.
 
 ساختار:
+
 📡 تیتر جذاب و دقیق
 
 خلاصه خبر در چند جمله کوتاه.
@@ -279,7 +336,10 @@ def generate_news(article):
     return ask_ai(instructions, context)
 
 
+# ================= EDUCATIONAL CONTENT =================
+
 def generate_tip():
+
     topics = [
         "ساخت ویدیو با هوش مصنوعی",
         "نورپردازی مجازی و تغییر نور عکس",
@@ -291,16 +351,20 @@ def generate_tip():
         "بهبود کیفیت عکس و ویدیو",
         "نوشتن پرامپت حرفه‌ای",
         "تولید محتوای شبکه‌های اجتماعی",
+        "ساخت تیزر تبلیغاتی با هوش مصنوعی",
+        "حذف و جایگزینی پس‌زمینه ویدیو"
     ]
 
-    topic = topics[
-        int(time.time()) // 10800 % len(topics)
-    ]
+    index = int(time.time()) // 10800 % len(topics)
+
+    topic = topics[index]
 
     instructions = SYSTEM_STYLE + """
+
 یک آموزش کوتاه و واقعاً کاربردی درباره موضوع مشخص‌شده بنویس.
 
 ساختار:
+
 🎓 عنوان آموزشی
 
 توضیح مختصر مسئله.
@@ -315,81 +379,124 @@ def generate_tip():
     return ask_ai(instructions, topic)
 
 
+# ================= IMAGE PROMPT =================
+
 def generate_prompt():
+
     instructions = """
+
 تو متخصص طراحی پرامپت برای تولید تصویر تبلیغاتی هستی.
 
-یک ایده خلاقانه و حرفه‌ای در حوزه عکاسی تبلیغاتی،
-تولید محتوا، طراحی گرافیک یا فیلم‌سازی انتخاب کن.
+یک ایده خلاقانه و حرفه‌ای در حوزه:
 
-خروجی باید شامل:
-- یک توضیح کوتاه فارسی درباره ایده
-- یک پرامپت انگلیسی دقیق و آماده کپی
+- عکاسی تبلیغاتی
+- تولید محتوا
+- طراحی گرافیک
+- فیلم‌سازی
+- تبلیغات
+- تکنولوژی و هوش مصنوعی
 
-پرامپت باید درباره نور، ترکیب‌بندی، زاویه دوربین،
-جنس متریال و سبک بصری توضیح کافی داشته باشد.
+انتخاب کن.
+
+خروجی شامل:
+
+🎨 یک توضیح کوتاه فارسی درباره ایده
+
+📝 یک پرامپت انگلیسی دقیق و آماده کپی
+
+پرامپت باید درباره موارد زیر توضیح کافی داشته باشد:
+
+- نورپردازی
+- ترکیب‌بندی
+- زاویه دوربین
+- جنس متریال
+- سبک بصری
+- کیفیت و جزئیات
+
+پرامپت باید خلاقانه و کاربردی باشد.
 
 فقط متن نهایی را بنویس.
 """
 
-    return ask_ai(
-        instructions,
-        "Create a fresh, original and commercially useful AI image prompt."
+    context = (
+        "Create a fresh, original and commercially useful "
+        "AI image generation prompt for media professionals."
     )
 
+    return ask_ai(instructions, context)
+
+
+# ================= ANALYSIS CONTENT =================
 
 def generate_insight():
+
     instructions = SYSTEM_STYLE + """
+
 یک تحلیل کوتاه و هوشمندانه درباره تأثیر هوش مصنوعی
 بر آینده تولید محتوا، تبلیغات، عکاسی یا فیلم‌سازی بنویس.
 
-یک مسئله واقعی را مطرح کن.
-بعد از زاویه‌ای متفاوت به آن نگاه کن.
+ساختار:
+
+یک مسئله واقعی مطرح کن.
+
+از زاویه‌ای متفاوت به آن نگاه کن.
+
 در پایان یک نتیجه عملی ارائه بده.
 
 از پیش‌بینی قطعی و ادعاهای بدون پشتوانه خودداری کن.
 """
 
-    return ask_ai(
-        instructions,
-        "یک تحلیل تازه و غیرتکراری برای فعالان رسانه و تولید محتوا."
+    context = (
+        "یک تحلیل تازه و غیرتکراری برای فعالان "
+        "رسانه و تولید محتوا بنویس."
     )
 
+    return ask_ai(instructions, context)
 
-# ---------------- TELEGRAM ----------------
 
-def send_telegram(text):
+# ================= TELEGRAM =================
+
+def send_telegram(message):
+
     url = (
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+        f"https://api.telegram.org/bot"
+        f"{BOT_TOKEN}/sendMessage"
     )
 
     response = requests.post(
         url,
         json={
             "chat_id": CHANNEL_ID,
-            "text": text[:4000],
+            "text": message[:4000],
             "disable_web_page_preview": True
         },
         timeout=30
     )
 
-    response.raise_for_status()
+    if not response.ok:
+
+        raise RuntimeError(
+            f"Telegram HTTP error: {response.text[:1000]}"
+        )
 
     result = response.json()
 
     if not result.get("ok"):
+
         raise RuntimeError(
             f"Telegram error: {result}"
         )
 
 
-# ---------------- MAIN ----------------
+# ================= MAIN =================
 
 def main():
+
     now = datetime.now(TEHRAN)
 
     slot = now.hour // 3
-    kind = CONTENT_SCHEDULE[slot]
+
+    content_type = CONTENT_SCHEDULE[slot]
 
     run_key = (
         now.strftime("%Y-%m-%d")
@@ -397,58 +504,91 @@ def main():
         + str(slot)
     )
 
+    print("Current Tehran time:", now.isoformat())
+
+    print("Publishing slot:", slot)
+
+    print("Content type:", content_type)
+
     state, sha = load_state()
 
     if state.get("last_run_key") == run_key:
-        print("This publishing slot has already been processed.")
+
+        print("This slot has already been published.")
+
         return
 
-    seen = set(state.get("seen_news", []))
+    seen_news = set(
+        state.get("seen_news", [])
+    )
+
     selected_article = None
 
-    if kind == "news":
+    if content_type == "news":
+
         articles = get_news()
 
         available = [
-            article for article in articles
-            if article["id"] not in seen
+            article
+            for article in articles
+            if article["id"] not in seen_news
         ]
 
         if available:
+
             selected_article = available[0]
-            message = generate_news(selected_article)
+
+            message = generate_news(
+                selected_article
+            )
+
         else:
-            print("No fresh unseen news. Switching to educational content.")
+
+            print("No fresh news found.")
+
             message = generate_tip()
 
-    elif kind == "tip":
+    elif content_type == "tip":
+
         message = generate_tip()
 
-    elif kind == "prompt":
+    elif content_type == "prompt":
+
         message = generate_prompt()
 
     else:
+
         message = generate_insight()
 
     if not message or len(message.strip()) < 50:
-        raise RuntimeError("Generated content is too short.")
+
+        raise RuntimeError(
+            "Generated content is too short."
+        )
+
+    print("Generated content successfully.")
 
     send_telegram(message)
 
-    if selected_article:
-        seen.add(selected_article["id"])
+    print("Telegram publication successful.")
 
-    state["seen_news"] = list(seen)[-300:]
+    if selected_article:
+
+        seen_news.add(
+            selected_article["id"]
+        )
+
+    state["seen_news"] = list(seen_news)[-300:]
+
     state["last_run_key"] = run_key
 
     save_state(state, sha)
 
-    print(
-        f"Published successfully. "
-        f"Date: {now.strftime('%Y-%m-%d %H:%M')} "
-        f"Type: {kind}"
-    )
+    print("Publishing history saved.")
+
+    print("AI Media Daily finished successfully.")
 
 
 if __name__ == "__main__":
+
     main()
