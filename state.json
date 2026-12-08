@@ -1,11 +1,12 @@
 {
   "seen_news": [
-    "d7fc64141297a4b7c29d",
-    "4dc1b7a8c0508de0bbda",
-    "1a9955bd3dee1ca1bfdc",
-    "e0e03f2247270836d6e8",
     "0b498806f5749f02e9b4",
-    "0cc8ad6c16bce6743ae8"
+    "e0e03f2247270836d6e8",
+    "d7fc64141297a4b7c29d",
+    "1a9955bd3dee1ca1bfdc",
+    "4dc1b7a8c0508de0bbda",
+    "0cc8ad6c16bce6743ae8",
+    "88c9ca7a6d92cfa7a8ab"
   ],
-  "last_run_key": "2026-12-08-2"
+  "last_run_key": "2026-12-08-3"
 }
