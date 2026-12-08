@@ -1,10 +1,11 @@
 {
   "seen_news": [
-    "d7fc64141297a4b7c29d",
     "1a9955bd3dee1ca1bfdc",
-    "4dc1b7a8c0508de0bbda",
     "0cc8ad6c16bce6743ae8",
-    "e0e03f2247270836d6e8"
+    "0b498806f5749f02e9b4",
+    "e0e03f2247270836d6e8",
+    "4dc1b7a8c0508de0bbda",
+    "d7fc64141297a4b7c29d"
   ],
-  "last_run_key": "2026-12-08-0"
+  "last_run_key": "2026-12-08-1"
 }
