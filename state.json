@@ -1,21 +1,21 @@
 {
   "seen_news": [
+    "fd607fe4fa55ec3b18df",
     "4cdc1f8925d7e9c532b1",
-    "ec696392d802cf5ef78f",
     "d7fc64141297a4b7c29d",
-    "289eaaa56b94bb30f782",
-    "9c0851c31e4731efc2b0",
-    "1a9955bd3dee1ca1bfdc",
-    "07d25030b38de96e8694",
-    "88c9ca7a6d92cfa7a8ab",
-    "4dc1b7a8c0508de0bbda",
     "394475ebb23c8637e4f0",
-    "85dbfcb0f4a8a0032b12",
     "0b498806f5749f02e9b4",
     "e0e03f2247270836d6e8",
+    "07d25030b38de96e8694",
+    "289eaaa56b94bb30f782",
+    "1a9955bd3dee1ca1bfdc",
     "0cc8ad6c16bce6743ae8",
+    "4dc1b7a8c0508de0bbda",
     "1a6b30badb691c99ca77",
-    "fd607fe4fa55ec3b18df"
+    "85dbfcb0f4a8a0032b12",
+    "88c9ca7a6d92cfa7a8ab",
+    "ec696392d802cf5ef78f",
+    "9c0851c31e4731efc2b0"
   ],
-  "last_run_key": "2026-12-17-4"
+  "last_run_key": "2026-12-17-5"
 }
